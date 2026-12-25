@@ -8,7 +8,6 @@
 import Testing
 import SwiftUI
 import simd
-import class RealityKit.Entity
 @testable import DeviceChromeKit
 
 @Test func pressReleaseAndCancel() {
@@ -27,6 +26,42 @@ import class RealityKit.Entity
     let missing = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     #expect(!DeviceChrome.isAvailable(developerRoot: missing))
     #expect(throws: ChromeError.self) { try DeviceModel.installed(developerRoot: missing) }
+}
+
+@Test func packagedProfilesAndFallback() throws {
+    let missing = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let bundle = try #require(DeviceAssets.bundledRoot)
+    let local = try? DeviceModel.installed(developerRoot: DeviceAssets.localRoot)
+    let packaged = try? DeviceModel.installed(developerRoot: bundle)
+    if let local {
+        #expect(try #require(packaged).map(\.id) == local.map(\.id))
+    }
+    if let packaged {
+        let offline = try DeviceModel.discover(bundle: bundle, local: missing)
+        #expect(offline.map(\.id) == packaged.map(\.id))
+        #expect(try DeviceModel.installed().map(\.resources) == packaged.map(\.resources))
+        #expect(DeviceChrome.isAvailable(developerRoot: bundle))
+        let fallback = try DeviceModel.discover(bundle: missing, local: bundle)
+        #expect(fallback.map(\.id) == packaged.map(\.id))
+    }
+    #expect(throws: ChromeError.self) { try DeviceModel.discover(bundle: nil, local: missing) }
+}
+
+@Test func packagedDuoAndFallback() throws {
+    let bundle = try #require(DeviceAssets.bundledRoot)
+    let missing = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let offline = ["DEVELOPER_DIR": missing.path]
+    #expect(throws: FoldableError.missingModel) { try DuoRig.modelURL(environment: offline, bundle: nil) }
+    let local = try? DuoRig.modelURL(environment: [:], bundle: nil)
+    let model = bundle.appending(path: "V68.usdz")
+    if local != nil || FileManager.default.isReadableFile(atPath: model.path) {
+        let url = try DuoRig.modelURL(environment: offline)
+        #expect(url.path == model.path)
+        #expect(try DuoRig(url: url).names.count == 31)
+        if let local {
+            #expect(try DuoRig.modelURL(environment: ["DUO_MODEL_PATH": local.path]).path == local.path)
+        }
+    }
 }
 
 @Test func incompleteInstallationCannotRender() throws {
@@ -92,7 +127,8 @@ func representativeGeometry() throws {
         #expect(chrome.screenFrame.origin == CGPoint(x: 27, y: 18))
         let volume = try #require(chrome.buttons.first { $0.name == "volume-up" })
         #expect(volume.usagePage == 12 && volume.usage == 233)
-        #expect(volume.frame.minX < chrome.layout.body.minX)
+        #expect(volume.frame == CGRect(x: 6, y: 221, width: 11, height: 64))
+        #expect(volume.rolloverFrame == CGRect(x: 1, y: 221, width: 11, height: 64))
         #expect(volume.rolloverFrame.minX < volume.frame.minX)
         #expect(chrome.mask != nil)
     }
@@ -118,6 +154,22 @@ func representativeGeometry() throws {
     let edge = try #require(pixels.colorAt(x: Int(chrome.screenFrame.minX) - 4, y: y))
     #expect(edge.alphaComponent > 0.9)
     #expect(pixels.colorAt(x: 0, y: 0)?.alphaComponent == 0)
+}
+
+@Test(.enabled(if: !installedModels.isEmpty))
+@MainActor func crownSnapshotContainsOnlyArtwork() throws {
+    guard let model = installedModels.first(where: { $0.name == "Apple Watch Ultra (49mm)" }) else { return }
+    let chrome = try DeviceChrome(model: model)
+    let crown = try #require(chrome.buttons.first { $0.type == "crown" })
+    let view = DeviceChromeView(chrome) { Color.black }
+        .onDigitalCrownScroll { _ in Issue.record("A snapshot cannot receive scroll events") }
+        .frame(width: chrome.size.width, height: chrome.size.height)
+    let image = try #require(ImageRenderer(content: view).cgImage)
+    let pixels = NSBitmapImageRep(cgImage: image)
+    // A live AppKit overlay in a snapshot produces a yellow placeholder here.
+    let color = try #require(pixels.colorAt(x: Int(crown.frame.midX), y: Int(crown.frame.midY))?.usingColorSpace(.sRGB))
+    #expect(color.alphaComponent > 0.9)
+    #expect(color.redComponent < 0.5 && color.greenComponent < 0.5)
 }
 
 @Test(.enabled(if: !installedModels.isEmpty))
@@ -174,11 +226,8 @@ func stretchedEdgesAreOpaque() throws {
     }
     try await Task.sleep(for: .milliseconds(35))
     let actual = try #require(status)
-    if actual.backend == .resourceBased {
-        #expect(actual.fallbackReason?.isEmpty == false)
-    } else {
-        #expect(actual.fallbackReason == nil)
-    }
+    #expect(actual.backend == .resourceBased)
+    #expect(actual.fallbackReason == nil)
     // Send events only to this test's invisible window, never to the system event stream.
     func send(_ type: NSEvent.EventType, at point: CGPoint) throws {
         let event = try mouseEvent(type, at: point, in: window)
@@ -186,8 +235,8 @@ func stretchedEdgesAreOpaque() throws {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
     }
     let center = CGPoint(x: size.width / 2, y: size.height / 2)
-    func scroll(_ amount: Int32, at point: CGPoint) throws {
-        let wheel = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+    func scroll(_ amount: Int32, at point: CGPoint, units: CGScrollEventUnit = .pixel) throws {
+        let wheel = try #require(CGEvent(scrollWheelEvent2Source: nil, units: units, wheelCount: 1,
                                          wheel1: amount, wheel2: 0, wheel3: 0))
         let location = window.convertPoint(toScreen: point)
         wheel.location = CGPoint(x: location.x, y: (NSScreen.screens.first?.frame.height ?? 0) - location.y)
@@ -201,11 +250,12 @@ func stretchedEdgesAreOpaque() throws {
         expectedButton = button
         let key = CGPoint(x: button.frame.midX / 2, y: size.height - button.frame.midY / 2)
         events.removeAll()
-        if button.type == "crown", actual.backend == .nativeDeviceKit {
+        if button.type == "crown" {
             try scroll(-43, at: key)
             try scroll(7, at: key)
+            try scroll(3, at: key, units: .line)
             try scroll(12, at: center)
-            #expect(crownReadings == [43, -7])
+            #expect(crownReadings == [43, -7, -3])
             #expect(events.isEmpty)
         }
         try send(.leftMouseDown, at: key)
@@ -224,57 +274,24 @@ func stretchedEdgesAreOpaque() throws {
     #expect(screenTaps == 1)
 }
 
-@Test @MainActor func invalidImageIsRejected() {
-    let source = URL(fileURLWithPath: #filePath)
-    #expect(throws: NativeFailure.self) { _ = try NativeDeviceKit.load(framework: source) }
-}
-
 @Test(.enabled(if: !installedModels.isEmpty))
 func installedAvailability() {
     #expect(DeviceChrome.isAvailable)
 }
 
-@Test(.enabled(if: !installedModels.isEmpty))
-@MainActor func automaticFallback() throws {
-    let chrome = try DeviceChrome(model: #require(installedModels.first))
-    let missing = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    let automatic = ChromeSession(chrome: chrome) {
-        try NativeDeviceKit.load(framework: missing)
-    }
-    #expect(automatic.status.backend == .resourceBased)
-    #expect(automatic.status.fallbackReason?.isEmpty == false)
-    #expect(automatic.native == nil)
-    let failedView = ChromeSession(chrome: chrome) {
-        { _, _, _, _, _, _, _, _ in throw NativeFailure("Invalid native layout") }
-    }
-    #expect(failedView.status.backend == .resourceBased)
-    #expect(failedView.status.fallbackReason == "Invalid native layout")
-    #expect(DeviceChrome.isAvailable)
+@Test func legacyStatusIsSourceCompatible() {
+    #expect(DeviceChromeBackend(rawValue: "nativeDeviceKit") == .nativeDeviceKit)
+    #expect(DeviceChromeBackend(rawValue: "resourceBased") == .resourceBased)
 }
 
-@Test(.enabled(if: !installedModels.isEmpty))
-@MainActor func nativeDisplayCoverage() throws {
-    _ = NSApplication.shared
-    var count = 0
-    for model in installedModels {
-        try autoreleasepool {
-            let chrome = try DeviceChrome(model: model)
-            let session = ChromeSession(chrome: chrome)
-            if session.native != nil {
-                count += 1
-            } else {
-                #expect(session.status.backend == .resourceBased)
-                #expect(session.status.fallbackReason?.isEmpty == false)
-            }
-        }
-    }
-    print("Native DeviceKit views:", count, "of", installedModels.count)
-    if case .failure(let error) = NativeDeviceKit.shared {
-        print("Resource fallback:", error.localizedDescription)
-        #expect(count == 0)
-    } else {
-        #expect(count > 0)
-    }
+@Test func keyTravelExcludesTheHiddenPortionOfThePDF() throws {
+    let input = Manifest.Input(name: "volume-up", accessibilityTitle: "Volume Up", type: "button",
+                               image: "Up", imageDown: "Down", usagePage: 12, usage: 233,
+                               onTop: false, anchor: .top, align: .leading,
+                               offsets: .init(normal: .init(x: 125, y: 8), rollover: .init(x: 125, y: 3)))
+    let size = try input.visibleSize(CGSize(width: 65, height: 16))
+    #expect(size == CGSize(width: 65, height: 11))
+    #expect(throws: ChromeError.self) { try input.visibleSize(CGSize(width: 65, height: 4)) }
 }
 
 @Test func foldableAnglesAndProfiles() {
@@ -289,10 +306,55 @@ func installedAvailability() {
     #expect(!DeviceFoldableChrome.showsCover(.degrees(180)))
 }
 
-@Test @MainActor func unrecognizedFoldableCodeIsRejected() {
-    let changed = Data(repeating: 0, count: 0xb600c)
-    #expect(!changed.withUnsafeBytes { NativeFoldable.verifiedText($0) })
-    #expect(!Data().withUnsafeBytes { NativeFoldable.verifiedText($0) })
+@Test func missingAssetProducesAnError() {
+    #expect(throws: FoldableError.missingModel) {
+        try DuoRig.modelURL(environment: ["DUO_MODEL_PATH": "/missing-\(UUID()).usdz"])
+    }
+}
+
+@Suite(.enabled(if: (try? DuoRig.modelURL()) != nil, "Requires a local V68.usdz"))
+struct DuoRigTests {
+    @Test func hingeTracksRequestedAngle() throws {
+        let rig = try DuoRig(url: DuoRig.modelURL())
+        for angle: Float in [0, 24.25, 45, 90, 121.75, 154, 180] {
+            let pose = rig.pose(angle: angle)
+            let left = pose[24].rotation.act([1, 0, 0])
+            let right = pose[25].rotation.act([1, 0, 0])
+            let measured = atan2(simd_length(simd_cross(left, right)), simd_dot(left, right))
+            #expect(abs(measured * 180 / .pi - angle) < 0.02)
+        }
+        #expect(rig.pose(angle: -10) == rig.pose(angle: 0))
+        #expect(rig.pose(angle: 220) == rig.pose(angle: 180))
+    }
+
+    @Test func independentKeyMotion() throws {
+        let rig = try DuoRig(url: DuoRig.modelURL())
+        for angle: Float in [0, 90, 180] {
+            let idle = rig.pose(angle: angle)
+            let combined = rig.pose(angle: angle, presses: [.power: 1, .cameraControl: 1, .volumeUp: 1, .volumeDown: 1])
+            for key in DeviceFoldableButton.allCases {
+                let index = key.track.joint
+                let pressed = rig.pose(angle: angle, presses: [key: 1])
+                let half = rig.pose(angle: angle, presses: [key: 0.5])
+                #expect(idle.indices.filter { idle[$0] != pressed[$0] } == [index])
+                #expect(combined[index] == pressed[index])
+                let fullTravel = simd_distance(pressed[index].translation, idle[index].translation)
+                let halfTravel = simd_distance(half[index].translation, idle[index].translation)
+                #expect(halfTravel > 0 && halfTravel < fullTravel)
+                #expect(rig.pose(angle: angle, presses: [key: 0]) == idle)
+            }
+        }
+    }
+}
+
+@Test func hitRegionFollowsTheKeyAndIncludesBothEnds() {
+    let target = KeyTarget(a: .zero, b: .init(x: 20, y: 20), label: .init(x: 10, y: 40))
+    #expect(target.distance(to: target.a) == 0)
+    #expect(target.distance(to: CGPoint(x: 10, y: 10)) == 0)
+    #expect(target.distance(to: target.b) == 0)
+    #expect(target.distance(to: .init(x: 23, y: 24)) == 5)
+    let edgeOn = KeyTarget(a: .zero, b: .zero, label: .zero)
+    #expect(edgeOn.distance(to: .init(x: 3, y: 4)) == 5)
 }
 
 @Test(.enabled(if: !installedModels.isEmpty))
@@ -309,30 +371,13 @@ func installedAvailability() {
         } cover: {
             Color(.sRGB, red: 0, green: 0, blue: 1)
         }
-        .preview(using: nil)
+        .preview(in3D: false)
         .frame(width: 480, height: 340)
         let image = try #require(ImageRenderer(content: view).cgImage)
         let pixels = NSBitmapImageRep(cgImage: image)
         let center = try #require(pixels.colorAt(x: image.width / 2, y: image.height / 2)?.usingColorSpace(.sRGB))
         #expect((angle == 0 ? center.blueComponent : center.redComponent) > 0.9)
         #expect(center.alphaComponent > 0.9)
-    }
-}
-
-@Test(.enabled(if: !installedModels.isEmpty))
-@MainActor func nativeFoldablePreview() throws {
-    _ = NSApplication.shared
-    guard case .success(let render) = NativeFoldable.shared else {
-        #expect(!DeviceFoldableChrome.is3DAvailable)
-        #expect(DeviceFoldableChrome.fallbackReason?.isEmpty == false)
-        return
-    }
-    #expect(DeviceFoldableChrome.fallbackReason == nil)
-    #expect(DeviceFoldableChrome.is3DAvailable)
-    let inside = AnyView(Text("Inside"))
-    let outside = AnyView(Text("Outside"))
-    for degrees in [0.0, 90, 180, 0] {
-        _ = render(.degrees(degrees), 0.75, inside, outside, FoldableInput(), true)
     }
 }
 
@@ -350,131 +395,68 @@ func installedAvailability() {
     }
 }
 
-private final class TestFoldScene {
-    enum Key { case power, volumeUp, volumeDown, cameraControl, unknown }
-    var _heldButton: Key?
-    var _activeScreen: FoldablePanel?
-    var _lastForwardedUnit: CGPoint?
-    var _wrapperEntity: Entity?
-    var _lastRenderedPose: (matrix: Int, hingeDegrees: Double)?
-    var _loadError: Error?
-}
-
-@Test @MainActor func rotationBindingAndDragLock() {
-    let input = FoldableInput()
-    let scene = TestFoldScene()
-    let wrapper = Entity()
-    scene._wrapperEntity = wrapper
-    scene._activeScreen = .inner
-    scene._lastForwardedUnit = CGPoint(x: 0.5, y: 0.5)
-    input.scene = scene
-    let start = DeviceRotation(pitch: .degrees(12), yaw: .degrees(34))
-    var pose = start
-    let binding = Binding(get: { pose }, set: { pose = $0 })
-    let handle: FoldableInput.Handler = { _, _ in Issue.record("Unexpected physical button") }
-    let travel = CGSize(width: 36, height: 12)
-    input.apply(start, cover: false)
-    #expect(abs(simd_dot(wrapper.orientation.vector, start.orientation(cover: false).vector)) > 0.99999)
-    for free in [false, true] {
-        input.begin(handle)
-        input.move(travel, free: free, rotation: binding, cover: false)
-        #expect((pose != start) == free)
-        #expect(abs(simd_dot(wrapper.orientation.vector, pose.orientation(cover: false).vector)) > 0.99999)
-        input.finish(translation: travel, emit: handle, rotation: binding)
+@Test @MainActor func foldableHoverLabels() throws {
+    let controls = FoldableControls(frame: CGRect(x: 0, y: 0, width: 600, height: 500))
+    controls.update([
+        .volumeDown: KeyTarget(a: CGPoint(x: 240, y: 60), b: CGPoint(x: 270, y: 60), label: CGPoint(x: 255, y: 36)),
+        .volumeUp: KeyTarget(a: CGPoint(x: 285, y: 60), b: CGPoint(x: 315, y: 60), label: CGPoint(x: 300, y: 36)),
+        .power: KeyTarget(a: CGPoint(x: 500, y: 140), b: CGPoint(x: 500, y: 195), label: CGPoint(x: 524, y: 168)),
+        .cameraControl: KeyTarget(a: CGPoint(x: 500, y: 310), b: CGPoint(x: 500, y: 365), label: CGPoint(x: 524, y: 337))
+    ])
+    #expect(controls.icons.count == 4)
+    #expect(controls.icons.values.allSatisfy { $0.image != nil && $0.alphaValue == 0 })
+    for key in DeviceFoldableButton.allCases {
+        let target = try #require(controls.targets[key])
+        controls.hover(target.label)
+        for (other, icon) in controls.icons {
+            let opacity = icon.alphaValue
+            if other == key {
+                #expect(opacity > 0.95)
+            } else if other.isVolume == key.isVolume {
+                #expect(opacity > 0 && opacity < 0.4)
+            } else {
+                #expect(opacity == 0)
+            }
+        }
     }
-    input.apply(pose, cover: true)
-    #expect(abs(simd_dot(wrapper.orientation.vector, pose.orientation(cover: true).vector)) > 0.99999)
-}
-
-@Test @MainActor func innerScrollPreservesOriginalEvent() throws {
-    let wheel = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
-                                     wheel1: -90, wheel2: 23, wheel3: 0))
-    let event = try #require(NSEvent(cgEvent: wheel))
-    let originalX = event.scrollingDeltaX
-    let originalY = event.scrollingDeltaY
-    let mapped = FoldableHost.Surface.innerScroll(event)
-    #expect(mapped.scrollingDeltaX == originalY)
-    #expect(mapped.scrollingDeltaY == -originalX)
-    #expect(event.scrollingDeltaX == originalX)
-    #expect(event.scrollingDeltaY == originalY)
-}
-
-@Test @MainActor func projectedScreenContact() {
-    let input = FoldableInput()
-    let scene = TestFoldScene()
-    input.scene = scene
-    let handle: FoldableInput.Handler = { _, _ in Issue.record("Unexpected physical button") }
-    for panel in [FoldablePanel.cover, .inner] {
-        scene._activeScreen = panel
-        scene._lastForwardedUnit = CGPoint(x: 0.25, y: 0.5)
-        input.begin(handle)
-        #expect(input.screenContact == panel)
-        #expect(input.contactLocation == CGPoint(x: 0.25, y: 0.5))
-        scene._lastForwardedUnit = CGPoint(x: 0.5, y: 0.75)
-        #expect(input.contactLocation == CGPoint(x: 0.5, y: 0.75))
-        input.cancel(handle)
-        #expect(input.screenContact == nil)
-        #expect(input.contactLocation == nil)
-    }
+    controls.hover(nil)
+    #expect(controls.icons.values.allSatisfy { $0.alphaValue == 0 })
 }
 
 @Test @MainActor func foldableButtonPhases() {
     let input = FoldableInput()
-    let scene = TestFoldScene()
-    input.scene = scene
     var events = [String]()
     let record: FoldableInput.Handler = { events.append("\($0.name) \($1)") }
-
-    for key in [TestFoldScene.Key.volumeUp, .volumeDown, .power, .cameraControl, .unknown] {
-        scene._heldButton = key
-        input.begin(record)
-        scene._heldButton = nil
+    for key in DeviceFoldableButton.allCases {
+        input.begin(key, emit: record)
         input.finish(translation: .zero, emit: record)
         input.cancel(record)
     }
     #expect(events == DeviceFoldableButton.allCases.flatMap { button in
         ["down", "up", "click"].map { "\(button.name) \($0)" }
     })
-
     events = []
-    scene._heldButton = .power
-    input.begin(record)
-    input.begin(record)
-    #expect(events == ["power down"])
+    input.begin(.power, emit: record)
+    input.begin(.power, emit: record)
     input.cancel(record)
     input.finish(translation: .zero, emit: record)
-    #expect(events == ["power down", "power up"])
-    input.begin(record)
-    input.finish(translation: CGSize(width: 0, height: 70), emit: record)
+    input.begin(.power, emit: record)
+    input.move(CGSize(width: 0, height: 70))
+    input.finish(translation: .zero, emit: record)
     #expect(events == ["power down", "power up", "power down", "power up"])
-}
-
-@Test @MainActor func renderedHingeAndSceneErrors() async {
-    let input = FoldableInput()
-    let scene = TestFoldScene()
-    input.scene = scene
-    scene._lastRenderedPose = (0, 37.25)
-    var angles = [Double]()
-    let failure = await input.observe(target: .degrees(90)) { angle in
-        angles.append(angle.degrees)
-        scene._lastRenderedPose = (0, 90)
-    }
-    #expect(failure == nil)
-    #expect(angles.count == 2)
-    #expect(abs((angles.first ?? 0) - 37.25) < 0.001)
-    #expect(angles.last == 90)
-    scene._loadError = NativeFailure("Unable to load the model")
-    let error = await input.observe(target: .degrees(90), onAngle: nil)
-    #expect(error == "Unable to load the model")
 }
 
 // These tests send mouse events through the same AppKit application.
 @Suite(.serialized, .enabled(if: !installedModels.isEmpty))
 @MainActor struct WindowInputTests {
-    @Test func nativeFoldableAppEvents() async throws {
-        guard DeviceFoldableChrome.is3DAvailable, let screen = NSScreen.main else { return }
+    @Test func foldableAppEvents() async throws {
+        guard #available(macOS 15, *), DeviceFoldableChrome.is3DAvailable, let screen = NSScreen.main else { return }
         let chrome = try DeviceFoldableChrome()
         var presses = [DeviceButtonPhase]()
+        var keys = [DeviceFoldableButton]()
+        var rendered = [Double]()
+        var rotation = DeviceRotation.zero
+        let binding = Binding(get: { rotation }, set: { rotation = $0 })
         var taps = [String]()
         var loaded = false
         func panel(_ side: String) -> some View {
@@ -486,16 +468,16 @@ private final class TestFoldScene {
             }
         }
         func preview(_ degrees: Double) -> some View {
-            DeviceFoldableView(chrome, hingeAngle: .degrees(degrees), allowsFreeRotation: true) {
+            DeviceFoldableView(chrome, hingeAngle: .degrees(degrees), allowsFreeRotation: true, rotation: binding) {
                 panel("inner")
             } cover: {
                 panel("cover")
             }
             .onButton { key, phase in
-                #expect(key == .power)
+                keys.append(key)
                 presses.append(phase)
             }
-            .onHingeAngleChange { loaded = abs($0.degrees - degrees) < 0.001 }
+            .onHingeAngleChange { rendered.append($0.degrees); loaded = abs($0.degrees - degrees) < 0.001 }
         }
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 673, height: 533),
                               styleMask: [.borderless], backing: .buffered, defer: false)
@@ -513,6 +495,13 @@ private final class TestFoldScene {
             NSApp.sendEvent(event)
             try await Task.sleep(for: .milliseconds(70))
         }
+        func findSurface(_ view: NSView) -> FoldableHost.Surface? {
+            if let surface = view as? FoldableHost.Surface { return surface }
+            for child in view.subviews {
+                if let surface = findSurface(child) { return surface }
+            }
+            return nil
+        }
         let center = CGPoint(x: 337, y: 267)
         for degrees in [120.0, 0] {
             if degrees == 0 {
@@ -529,24 +518,82 @@ private final class TestFoldScene {
             try await send(.leftMouseUp, center)
             if degrees == 120 {
                 #expect(taps == ["inner"])
-                let power = CGPoint(x: 544, y: 311)
-                try await send(.leftMouseDown, power)
+            }
+            let surface = try #require(findSurface(host))
+            let controls = surface.controls
+            #expect(controls.targets.count == 4)
+            for key in DeviceFoldableButton.allCases {
+                let target = try #require(controls.targets[key])
+                #expect(target.distance(to: target.label) > 18)
+                #expect(controls.key(at: target.label) == key)
+                #expect(controls.key(at: target.a) == key)
+                let point = controls.convert(degrees == 0 ? target.a : target.label, to: nil)
+                keys.removeAll()
+                presses.removeAll()
+                try await send(.leftMouseDown, point)
                 #expect(presses == [.down])
-                try await send(.leftMouseUp, power)
+                try await send(.leftMouseUp, point)
                 #expect(presses == [.down, .up, .click])
+                #expect(keys == [key, key, key])
             }
         }
         #expect(taps == ["inner", "cover"])
+        #expect(rendered.contains { $0 > 0.1 && $0 < 119.9 })
+        try await send(.leftMouseDown, CGPoint(x: 30, y: 40))
+        try await send(.leftMouseDragged, CGPoint(x: 90, y: 55))
+        try await send(.leftMouseUp, CGPoint(x: 90, y: 55))
+        #expect(abs(rotation.yaw.radians - 0.48) < 0.001)
     }
 
     @Test func localPointerEventsAtHalfScale() async throws {
-        let names = ["iPhone 17 Pro", "iPhone 8", "Apple Watch Ultra 3 (49mm)", "iPad mini (A20 Pro)",
-                     "Apple Watch Series 10 (46mm)", "iPhone Duo (primary-1)"]
-        let selection = installedModels.filter { names.contains($0.name) }
+        var tested = Set<String>()
+        let selection = installedModels.filter { tested.insert($0.chromeIdentifier).inserted }
         for model in selection {
             try await verifyPointerEvents(model)
         }
         print("Exercised pointer input on \(selection.count) display configurations.")
+    }
+
+    @Test func muteSwitchLatchesOnlyOnClick() async throws {
+        guard let model = installedModels.first(where: { $0.name == "iPhone 12" }) else { return }
+        let chrome = try DeviceChrome(model: model)
+        let key = try #require(chrome.buttons.first(where: { $0.type == "switch" }))
+        let bounds = CGRect(origin: .zero, size: chrome.size)
+        let view = DeviceChromeView(chrome) { Color.black }
+            .frame(width: chrome.size.width, height: chrome.size.height)
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        window.alphaValue = 0
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(120))
+
+        let point = CGPoint(x: key.frame.midX, y: bounds.height - key.frame.midY)
+        @MainActor func capture() throws -> Data {
+            let area = host.convert(CGRect(x: point.x - 5, y: point.y - 12, width: 10, height: 24), from: nil)
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: area))
+            host.cacheDisplay(in: area, to: bitmap)
+            return try #require(bitmap.representation(using: .png, properties: [:]))
+        }
+        @MainActor func send(_ phase: NSEvent.EventType, _ p: CGPoint) async throws {
+            window.sendEvent(try mouseEvent(phase, at: p, in: window))
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let initial = try capture()
+        try await send(.leftMouseDown, point)
+        #expect(try capture() == initial)
+        try await send(.leftMouseUp, point)
+        let muted = try capture()
+        #expect(muted != initial)
+        let outside = CGPoint(x: bounds.midX, y: bounds.midY)
+        try await send(.leftMouseDown, point)
+        try await send(.leftMouseDragged, outside)
+        try await send(.leftMouseUp, outside)
+        #expect(try capture() == muted)
+        try await send(.leftMouseDown, point)
+        try await send(.leftMouseUp, point)
+        #expect(try capture() == initial)
     }
 
     @Test func foldableFallbackInput() async throws {
@@ -570,7 +617,7 @@ private final class TestFoldScene {
                 phases.append(phase)
             }
             .onHingeAngleChange { angles.append($0.degrees) }
-            .preview(using: nil)
+            .preview(in3D: false)
             .frame(width: size.width, height: size.height)
             let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
                                   styleMask: [.borderless], backing: .buffered, defer: false)

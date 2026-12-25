@@ -59,7 +59,7 @@ private struct Gallery: View {
                 models = try await Task.detached { try DeviceModel.installed() }.value
                 selected = models.first { $0.name == "iPhone 17 Pro" }?.id ?? models.first?.id
             } catch {
-                failure = "No usable device profiles were found. Check the Xcode developer resources.\n\(error.localizedDescription)"
+                failure = "No usable device profiles were found. Check the packaged resources or the local Xcode installation.\n\(error.localizedDescription)"
             }
         }
         .task(id: selected) {
@@ -84,7 +84,6 @@ private struct Gallery: View {
 
 private struct FlatPreview: View {
     let chrome: DeviceChrome
-    @State private var status: DeviceChromeStatus?
     @State private var events = [String]()
     @State private var clicks = 0
     @State private var crownDelta: CGFloat?
@@ -92,9 +91,10 @@ private struct FlatPreview: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            BackendIndicator(status: status)
+            Label("SwiftUI · 2D", systemImage: "rectangle.on.rectangle")
+                .font(.callout.weight(.medium))
                 .frame(maxWidth: .infinity, alignment: .leading)
-            DeviceChromeView(chrome, status: $status) { button, phase in
+            DeviceChromeView(chrome) { button, phase in
                 events = Array((events + ["\(button.name) \(phase)"]).suffix(3))
                 switch phase {
                 case .down: heldButton = button.title
@@ -106,7 +106,7 @@ private struct FlatPreview: View {
             }
             .onDigitalCrownScroll { crownDelta = $0 }
             .padding(12)
-            if status?.backend == .nativeDeviceKit, chrome.buttons.contains(where: { $0.type == "crown" }) {
+            if chrome.buttons.contains(where: { $0.type == "crown" }) {
                 HStack {
                     Text("Crown Scroll").foregroundStyle(.secondary)
                     if let crownDelta {
@@ -146,7 +146,7 @@ private struct FoldablePreview: View {
                     Label("Flat preview · \(reason)", systemImage: "rectangle.on.rectangle")
                     Spacer()
                 } else {
-                    Label("Native DeviceKit · 3D", systemImage: "cube")
+                    Label("RealityKit · 3D", systemImage: "cube")
                     Spacer()
                     Toggle("Free rotation", isOn: $freeRotation)
                         .toggleStyle(.switch)
@@ -173,7 +173,7 @@ private struct FoldablePreview: View {
                     Text(verbatim: button.title).fontWeight(.medium)
                     Text(verbatim: feedback.phases.map(String.init(describing:)).joined(separator: " → ")).foregroundStyle(.secondary)
                 } else {
-                    Text("Press a side key · Option-drag to rotate").foregroundStyle(.secondary)
+                    Text("Hover near a key · Option-drag to rotate").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Text("Clicks \(feedback.clicks)").monospacedDigit()
@@ -358,29 +358,6 @@ private struct DuoScreen: View {
             })
         }
         .frame(height: 64)
-    }
-}
-
-private struct BackendIndicator: View {
-    let status: DeviceChromeStatus?
-
-    var body: some View {
-        if let status {
-            let native = status.backend == .nativeDeviceKit
-            VStack(alignment: .leading, spacing: 4) {
-                Label(native ? "Native DeviceKit" : "Resource renderer",
-                      systemImage: native ? "cpu" : "photo.on.rectangle")
-                    .font(.callout.weight(.medium))
-                if let reason = status.fallbackReason {
-                    Text("Automatic fallback · \(reason)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .help(reason)
-                        .textSelection(.enabled)
-                }
-            }
-        }
     }
 }
 

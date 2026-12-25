@@ -16,8 +16,8 @@ let package = Package(
         .executable(name: "ChromeDemo", targets: ["ChromeDemo"])
     ],
     targets: [
-        .plugin(name: "BuildDeviceBridge", capability: .buildTool()),
-        .target(name: "DeviceChromeKit", plugins: ["BuildDeviceBridge"]),
+        .target(name: "DeviceChromeKit", plugins: ["PackDeviceAssets"]),
+        .plugin(name: "PackDeviceAssets", capability: .buildTool()),
         .executableTarget(name: "ChromeDemo", dependencies: ["DeviceChromeKit"]),
         .testTarget(name: "DeviceChromeKitTests", dependencies: ["DeviceChromeKit"])
     ]

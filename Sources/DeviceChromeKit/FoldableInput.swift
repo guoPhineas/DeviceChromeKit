@@ -5,15 +5,13 @@
 //  Created by Phineas Guo on 2026/12/22.
 //
 
-import RealityKit
 import SwiftUI
-import simd
 
-enum FoldablePanel: String {
+enum FoldablePanel {
     case cover, inner
 }
 
-/// Physical controls identified by the native iPhone Duo scene. Their projected
+/// Physical controls on the iPhone Duo model. Their projected
 /// geometry moves with the hinge. Flat profiles only include the first three keys.
 public enum DeviceFoldableButton: String, Sendable, CaseIterable {
     case volumeUp = "volume-up"
@@ -32,166 +30,149 @@ public enum DeviceFoldableButton: String, Sendable, CaseIterable {
         }
     }
 
-    init?(nativeName: String) {
-        switch nativeName {
-        case "volumeUp": self = .volumeUp
-        case "volumeDown": self = .volumeDown
-        case "power": self = .power
-        case "cameraControl": self = .cameraControl
-        default: return nil
+    var symbol: String {
+        switch self {
+        case .volumeUp: "speaker.plus"
+        case .volumeDown: "speaker.minus"
+        case .power: "lock"
+        case .cameraControl: "camera.shutter.button"
+        }
+    }
+
+    var fallbackSymbol: String {
+        switch self {
+        case .volumeUp: "speaker.wave.3"
+        case .volumeDown: "speaker.wave.1"
+        case .power: "lock"
+        case .cameraControl: "camera"
+        }
+    }
+
+    var isVolume: Bool { self == .volumeUp || self == .volumeDown }
+}
+
+struct KeyTarget {
+    let a, b, label: CGPoint
+
+    func distance(to point: CGPoint) -> CGFloat {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let lengthSquared = max(dx * dx + dy * dy, 0.001)
+        let t = min(1, max(0, ((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSquared))
+        return hypot(point.x - a.x - t * dx, point.y - a.y - t * dy)
+    }
+
+    func labelDistance(to point: CGPoint) -> CGFloat {
+        hypot(point.x - label.x, point.y - label.y)
+    }
+}
+
+/// Each edge reveals a pair of unframed symbols. The physical key remains
+/// clickable even before the label fades in.
+@MainActor
+final class FoldableControls: NSView {
+    private(set) var icons: [DeviceFoldableButton: NSImageView] = [:]
+    private var pointer: CGPoint?
+    // Track the requested visibility independently of in-flight AppKit animations.
+    private var opacity: [DeviceFoldableButton: CGFloat] = [:]
+    private(set) var targets: [DeviceFoldableButton: KeyTarget] = [:]
+    var held: DeviceFoldableButton? { didSet { refresh() } }
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        for key in DeviceFoldableButton.allCases {
+            let icon = NSImageView()
+            icon.image = NSImage(systemSymbolName: key.symbol, accessibilityDescription: key.title)
+                ?? NSImage(systemSymbolName: key.fallbackSymbol, accessibilityDescription: key.title)
+            icon.symbolConfiguration = .init(pointSize: 14, weight: .semibold)
+            icon.alphaValue = 0
+            icons[key] = icon
+            addSubview(icon)
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(_ targets: [DeviceFoldableButton: KeyTarget]) {
+        self.targets = targets
+        for (key, icon) in icons {
+            guard let label = targets[key]?.label else { icon.isHidden = true; continue }
+            icon.isHidden = false
+            icon.frame = CGRect(x: label.x - 13, y: label.y - 13, width: 26, height: 26)
+        }
+        refresh()
+    }
+
+    func hover(_ point: CGPoint?) {
+        pointer = point
+        refresh()
+    }
+
+    func key(at point: CGPoint) -> DeviceFoldableButton? {
+        targets.compactMap { key, target -> (DeviceFoldableButton, CGFloat)? in
+            let physical = target.distance(to: point)
+            let icon = target.labelDistance(to: point)
+            guard physical <= 8 || icon <= 17 else { return nil }
+            return (key, min(physical, icon))
+        }.min { $0.1 < $1.1 }?.0
+    }
+
+    private func refresh() {
+        let active = held ?? pointer.flatMap { key(at: $0) }
+        var groups = Set<Bool>()
+        if let held { groups.insert(held.isVolume) }
+        if let pointer {
+            for (key, target) in targets where target.distance(to: pointer) < 42 || target.labelDistance(to: pointer) < 35 {
+                groups.insert(key.isVolume)
+            }
+        }
+        for (key, icon) in icons {
+            let highlighted = active == key
+            let alpha: CGFloat = groups.contains(key.isVolume) ? (highlighted ? 1 : 0.24) : 0
+            guard opacity[key, default: 0] != alpha else { continue }
+            opacity[key] = alpha
+            icon.contentTintColor = highlighted ? .controlAccentColor : .labelColor
+            guard window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+                icon.alphaValue = alpha
+                continue
+            }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = highlighted ? 0.06 : 0.14
+                icon.animator().alphaValue = alpha
+            }
         }
     }
 }
 
-/// One observer per mounted preview. DeviceKit owns the scene and does the
-/// actual hit testing for both meshes and the floating button icons.
 @MainActor
 final class FoldableInput {
     typealias Handler = @MainActor (DeviceFoldableButton, DeviceButtonPhase) -> Void
-    weak var scene: AnyObject? {
-        didSet {
-            poseIndex = nil
-            lastDegrees = nil
-            applied = nil
-            appliedCover = nil
-        }
-    }
-
-    private(set) var screenContact: FoldablePanel?
-    var contactLocation: CGPoint? {
-        guard let scene, screenContact != nil else { return nil }
-        return Mirror(reflecting: scene).descendant("_lastForwardedUnit", 0) as? CGPoint
-    }
-
-    private var dragOrigin: simd_quatf?
+    private(set) var held: DeviceFoldableButton?
     private var dragged = false
-    private var applied: DeviceRotation?
-    private var appliedCover: Bool?
-    private var poseIndex: Int?
-    private var lastDegrees: Double?
-    private var tracking = false
-    private var held: DeviceFoldableButton?
 
-    private var wrapper: Entity? {
-        guard let scene else { return nil }
-        return Mirror(reflecting: scene).descendant("_wrapperEntity", 0) as? Entity
+    func begin(_ button: DeviceFoldableButton, emit: Handler) {
+        guard held == nil else { return }
+        held = button
+        dragged = false
+        emit(button, .down)
     }
 
-    func apply(_ rotation: DeviceRotation?, cover: Bool) {
-        guard let rotation, rotation != applied || appliedCover != cover,
-              let wrapper else { return }
-        wrapper.orientation = rotation.orientation(cover: cover)
-        applied = rotation
-        appliedCover = cover
+    func move(_ travel: CGSize) {
+        if hypot(travel.width, travel.height) > 6 { dragged = true }
     }
 
-    private func publishRotation(_ binding: Binding<DeviceRotation>?, cover: Bool) {
-        guard let binding, let scene, let wrapper else { return }
-        if dragOrigin == nil {
-            guard let mode = Mirror(reflecting: scene).descendant("_dragMode"),
-                  String(describing: mode) == "rotation" else { return }
-        }
-        let value = DeviceRotation(orientation: wrapper.orientation, cover: cover)
-        guard value != applied else { return }
-        // Mark native changes before writing back so a SwiftUI update does not
-        // feed rounding errors back into the renderer during the drag.
-        applied = value
-        appliedCover = cover
-        binding.wrappedValue = value
-    }
-
-    // Native rotation handles the bezel. Option-drag overrides screen input.
-    func move(_ translation: CGSize, free: Bool, rotation: Binding<DeviceRotation>?, cover: Bool) {
-        guard tracking else { return }
-        if hypot(translation.width, translation.height) > 6 { dragged = true }
-        guard free else { return }
-        guard screenContact != nil else {
-            publishRotation(rotation, cover: cover)
-            return
-        }
-        guard dragged, let wrapper else { return }
-        let origin = dragOrigin ?? wrapper.orientation
-        dragOrigin = origin
-        let yaw = simd_quatf(angle: Float(translation.width) * 0.008, axis: [0, 1, 0])
-        let pitch = simd_quatf(angle: Float(translation.height) * 0.008, axis: [1, 0, 0])
-        wrapper.orientation = simd_normalize(yaw * pitch * origin)
-        publishRotation(rotation, cover: cover)
-    }
-
-    // Called synchronously after the native renderer handles mouseDown.
-    func begin(_ emit: Handler) {
-        guard !tracking, let scene else { return }
-        tracking = true
-        let mirror = Mirror(reflecting: scene)
-        if let raw = mirror.descendant("_heldButton", 0),
-           let button = DeviceFoldableButton(nativeName: String(describing: raw)) {
-            held = button
-            emit(button, .down)
-        } else if let raw = mirror.descendant("_activeScreen", 0) {
-            screenContact = FoldablePanel(rawValue: String(describing: raw))
-        }
-    }
-
-    func finish(translation: CGSize, emit: Handler, rotation: Binding<DeviceRotation>? = nil, cover: Bool = false) {
-        guard tracking else { return }
-        publishRotation(rotation, cover: cover)
-        let click = !dragged && hypot(translation.width, translation.height) <= 6
-        release(click: click, emit: emit)
+    func finish(translation: CGSize, emit: Handler) {
+        move(translation)
+        guard let button = held else { return }
+        cancel(emit)
+        if !dragged { emit(button, .click) }
     }
 
     func cancel(_ emit: Handler) {
-        release(click: false, emit: emit)
-    }
-
-    private func release(click: Bool, emit: Handler) {
-        tracking = false
-        dragged = false
-        dragOrigin = nil
-        screenContact = nil
         guard let button = held else { return }
         held = nil
         emit(button, .up)
-        if click { emit(button, .click) }
-    }
-
-    // Inspect only the last rendered pose, not the spring's destination. SwiftUI
-    // cancels the task when the target changes or the view leaves the hierarchy.
-    func observe(target: Angle, rotation: Binding<DeviceRotation>? = nil,
-                 onAngle: (@MainActor (Angle) -> Void)?) async -> String? {
-        let cover = DeviceFoldableChrome.showsCover(target)
-        let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(10)
-        while !Task.isCancelled {
-            if let scene {
-                let mirror = Mirror(reflecting: scene)
-                if let error = mirror.descendant("_loadError", 0) as? Error {
-                    return error.localizedDescription
-                }
-                if poseIndex == nil {
-                    poseIndex = mirror.children.enumerated().first { $0.element.label == "_lastRenderedPose" }?.offset
-                    guard poseIndex != nil, mirror.descendant("_heldButton") != nil else {
-                        return "Incompatible DeviceKit scene input."
-                    }
-                }
-                if let poseIndex, let degrees = mirror.descendant(poseIndex, 0, "hingeDegrees") as? Double,
-                   degrees.isFinite {
-                    if lastDegrees != degrees {
-                        lastDegrees = degrees
-                        onAngle?(.degrees(degrees))
-                    }
-                    if let rotation, mirror.descendant("_orientationTarget", 0) == nil {
-                        apply(rotation.wrappedValue, cover: cover)
-                    }
-                    if (rotation == nil || appliedCover == cover)
-                        && (onAngle == nil || abs(degrees - target.degrees) < 0.00001) { return nil }
-                }
-            }
-            if clock.now >= deadline {
-                return lastDegrees == nil ? "DeviceKit did not render a scene." : nil
-            }
-            do { try await Task.sleep(for: .milliseconds(16)) }
-            catch { return nil }
-        }
-        return nil
     }
 }

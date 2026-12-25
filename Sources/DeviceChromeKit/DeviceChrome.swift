@@ -10,16 +10,19 @@ import CoreGraphics
 
 /// Prepared, immutable artwork. Retain it across SwiftUI updates.
 public struct DeviceChrome: Sendable {
-    /// True if at least one installed display can be prepared, even without the private framework.
-    /// Both renderers require a profile and artwork. This never loads DeviceKit.
+    /// True if at least one bundled or local profile and its artwork can be prepared.
     /// The check performs disk I/O. Run it off the main actor and outside SwiftUI's body.
     public static var isAvailable: Bool {
-        isAvailable(developerRoot: URL(fileURLWithPath: "/Library/Developer"))
+        canPrepare(try? DeviceModel.installed())
     }
 
     /// Checks the same developer root accepted by DeviceModel.installed(developerRoot:).
     public static func isAvailable(developerRoot: URL) -> Bool {
-        guard let models = try? DeviceModel.installed(developerRoot: developerRoot) else { return false }
+        canPrepare(try? DeviceModel.installed(developerRoot: developerRoot))
+    }
+
+    private static func canPrepare(_ models: [DeviceModel]?) -> Bool {
+        guard let models else { return false }
         // Try the smallest screen first to keep the probe's peak bitmap allocation low.
         return models.sorted {
             $0.screenSize.width * $0.screenSize.height < $1.screenSize.width * $1.screenSize.height
@@ -57,7 +60,7 @@ public struct DeviceChrome: Sendable {
         frameImage = try raster(size: layout.size) { context in
             let body = layout.body
             // Some profiles contain placeholder slices. Prefer the complete case when available.
-            if let composite = images.composite, !manifest.identifier.contains(".watch") {
+            if let composite = images.composite {
                 try asset(composite).draw(in: context, rect: body)
             } else {
                 let tl = try asset(images.topLeft)
@@ -101,11 +104,12 @@ public struct DeviceChrome: Sendable {
             let down = try asset(input.imageDown)
             let horizontal = input.anchor == .top || input.anchor == .bottom
             let rotate = input.name != "home" && horizontal != (up.size.width > up.size.height)
-            let size = rotate ? CGSize(width: up.size.height, height: up.size.width) : up.size
+            let page = rotate ? CGSize(width: up.size.height, height: up.size.width) : up.size
+            let size = try input.visibleSize(page)
             return ControlArtwork(button: input.button(size: size, in: layout.body),
                                   normal: try up.image(size: size, rotated: rotate),
                                   down: try down.image(size: size, rotated: rotate),
-                                  onTop: input.onTop, compositeUnder: input.imageDownDrawMode == "compositeUnder")
+                                  onTop: input.onTop)
         }
         buttons = controls.map(\.button)
     }
@@ -114,7 +118,7 @@ public struct DeviceChrome: Sendable {
 struct ControlArtwork: Sendable {
     let button: DeviceButton
     let normal, down: CGImage
-    let onTop, compositeUnder: Bool
+    let onTop: Bool
 }
 
 // The bitmap uses two pixels per layout point. Keep PDF coordinates local to each tile.

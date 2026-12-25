@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Metal
 
 /// Both iPhone Duo profiles, prepared once outside the view's body.
 public struct DeviceFoldableChrome: Sendable {
@@ -24,15 +25,20 @@ public struct DeviceFoldableChrome: Sendable {
         inner = try DeviceChrome(model: inside)
     }
 
-    /// Loads the optional native extension on first access. A non-nil reason
-    /// means the view will switch between flat previews instead of folding.
+    /// Checks the model file and graphics support without loading the private plugin.
     @MainActor public static var fallbackReason: String? {
-        if case .failure(let error) = NativeFoldable.shared { return error.localizedDescription }
-        return nil
+        guard #available(macOS 15, *), MTLCreateSystemDefaultDevice() != nil else {
+            return "The 3D preview requires macOS 15 and Metal."
+        }
+        do {
+            _ = try DuoRig.modelURL()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
     }
 
-    /// Whether the installed plugin passed preflight. A mounted view can still
-    /// report a model loading error through its fallbackReason binding.
+    /// A mounted view can also report decoding and rendering failures.
     @MainActor public static var is3DAvailable: Bool { fallbackReason == nil }
 
     static func normalized(_ angle: Angle) -> Angle {
@@ -46,7 +52,7 @@ public struct DeviceFoldableChrome: Sendable {
 /// A local iPhone Duo preview. Pass an angle from closed (0°) to flat (180°).
 /// Supply the inner screen in landscape and the cover in portrait. No simulator
 /// or connected device is needed. Bind `fallbackReason` to observe a switch to
-/// flat rendering, including errors reported after the native scene starts.
+/// flat rendering, including errors reported after the scene starts.
 /// Drag outside the screen to rotate. Option-drag rotates from the display.
 /// Screen presses, drags and scrolling are routed to the displayed SwiftUI content.
 /// Flat previews leave the 3D rotation binding untouched.
@@ -68,7 +74,6 @@ public struct DeviceFoldableView<Inner: View, Cover: View>: View {
     private let fallbackReason: Binding<String?>?
     private var buttonHandler: FoldableInput.Handler = { _, _ in }
     private var angleHandler: (@MainActor (Angle) -> Void)?
-    @State private var input = FoldableInput()
     @State private var sceneFailure: String?
     @Environment(\.isEnabled) private var enabled
 
@@ -85,7 +90,7 @@ public struct DeviceFoldableView<Inner: View, Cover: View>: View {
         self.cover = cover()
     }
 
-    /// Reports native presses and flat-profile buttons. A 3D press released
+    /// Reports 3D presses and flat-profile buttons. A 3D press released
     /// within six points of its starting position also emits a click.
     public func onButton(_ action: @escaping @MainActor (DeviceFoldableButton, DeviceButtonPhase) -> Void) -> Self {
         var copy = self
@@ -103,34 +108,18 @@ public struct DeviceFoldableView<Inner: View, Cover: View>: View {
 
     public var body: some View {
         let reason = sceneFailure ?? DeviceFoldableChrome.fallbackReason
-        preview(using: reason == nil ? try? NativeFoldable.shared.get() : nil)
+        preview(in3D: reason == nil)
             .onChange(of: reason, initial: true) { _, value in fallbackReason?.wrappedValue = value }
     }
 
     @ViewBuilder
-    func preview(using render: NativeFoldable.Renderer?) -> some View {
-        if let render {
-            let isCover = DeviceFoldableChrome.showsCover(angle)
-            let feedback = allowsFreeRotation ? rotation : nil
-            GeometryReader { proxy in
-                // Leave room for the hover controls beyond the physical edges.
-                let rotating = allowsFreeRotation || rotation != nil
-                let zoom = min(proxy.size.width / 960, proxy.size.height / (rotating ? 960 : 740))
-                let model = render(angle, Float(max(0.01, zoom)), AnyView(rotated(inner)),
-                                   AnyView(cover), input, allowsFreeRotation)
-                FoldableHost(model: model, input: input, cover: isCover,
-                             free: allowsFreeRotation, rotation: feedback,
-                             enabled: enabled, emit: buttonHandler)
-            }
-            .clipped()
-            .allowsHitTesting(enabled)
-            .onChange(of: rotation?.wrappedValue) { _, value in input.apply(value, cover: isCover) }
-            .task(id: angle) {
-                if let reason = await input.observe(target: angle, rotation: rotation, onAngle: angleHandler),
-                   !Task.isCancelled {
-                    sceneFailure = reason
-                }
-            }
+    func preview(in3D: Bool) -> some View {
+        if #available(macOS 15, *), in3D {
+            FoldableHost(chrome: chrome, inner: AnyView(inner), cover: AnyView(cover),
+                         angle: angle, free: allowsFreeRotation, rotation: rotation, enabled: enabled,
+                         emit: buttonHandler, onAngle: angleHandler, failure: { sceneFailure = $0 })
+                .clipped()
+                .allowsHitTesting(enabled)
         } else {
             flatPreview
                 .onChange(of: angle, initial: true) { _, value in angleHandler?(value) }

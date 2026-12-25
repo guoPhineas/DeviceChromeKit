@@ -7,6 +7,17 @@
 
 import SwiftUI
 
+public enum DeviceChromeBackend: String, Sendable {
+    /// Retained for source compatibility. No current view produces this value.
+    case nativeDeviceKit
+    case resourceBased
+}
+
+public struct DeviceChromeStatus: Equatable, Sendable {
+    public let backend: DeviceChromeBackend
+    public let fallbackReason: String?
+}
+
 /// A successful press emits down, up, click, in that order.
 public enum DeviceButtonPhase: Sendable, Equatable {
     /// The pointer went down inside the key.
@@ -22,9 +33,8 @@ public enum DeviceButtonPhase: Sendable, Equatable {
 /// Prepare a `DeviceChrome` once per selection, outside the view's body.
 /// The screen retains its own gestures. Add any desired status bar, safe-area padding,
 /// or live system overlays in the screen content. Hardware events are local callbacks only.
-/// Live views try DeviceKit first and automatically fall back to the prepared resources.
-/// Bind `status` to observe the selected renderer and any fallback reason.
-/// Synchronous snapshots render from the prepared artwork.
+/// Live views and snapshots share the same artwork. The optional status binding
+/// reports `.resourceBased` with no fallback reason once the view appears.
 ///
 ///     DeviceChromeView(chrome) { button, phase in
 ///         if phase == .click { print(button.name) }
@@ -49,9 +59,8 @@ public struct DeviceChromeView<Screen: View>: View {
         self.screen = screen()
     }
 
-    /// Receives the signed vertical delta of each native Digital Crown scroll event.
-    /// The value is DeviceKit's `delta.y`, without accumulation or conversion to degrees.
-    /// The resource renderer does not emit scroll events.
+    /// Receives the signed vertical delta of each scroll over the Digital Crown.
+    /// The value is `-NSEvent.scrollingDeltaY`, without accumulation or conversion to degrees.
     public func onDigitalCrownScroll(_ action: @escaping (CGFloat) -> Void) -> Self {
         var copy = self
         copy.crownScroll = action
@@ -59,44 +68,29 @@ public struct DeviceChromeView<Screen: View>: View {
     }
 
     public var body: some View {
-        ChromeSurface(chrome: chrome, status: status, onButton: onButton, crownScroll: crownScroll, screen: screen)
-            .id(Identity(model: chrome.model.id, resources: chrome.model.resources))
+        surface.id(Identity(model: chrome.model.id, resources: chrome.model.resources))
+            .onAppear {
+                status?.wrappedValue = DeviceChromeStatus(backend: .resourceBased, fallbackReason: nil)
+            }
     }
 
     private struct Identity: Hashable {
         let model: String
         let resources: URL
     }
-}
 
-private struct ChromeSurface<Screen: View>: View {
-    let chrome: DeviceChrome
-    let status: Binding<DeviceChromeStatus?>?
-    let onButton: (DeviceButton, DeviceButtonPhase) -> Void
-    let crownScroll: ((CGFloat) -> Void)?
-    let screen: Screen
-    @Environment(\.isEnabled) private var enabled
-    @State private var session: ChromeSession?
-
-    var body: some View {
+    private var surface: some View {
         GeometryReader { proxy in
             let size = chrome.size
             let scale = min(proxy.size.width / size.width, proxy.size.height / size.height)
             let rect = chrome.screenFrame
             ZStack {
-                if let session, let native = session.native {
-                    NativeControls(view: native, chrome: chrome, session: session, onButton: onButton)
-                        .onReceive(session.crownScroll) { deltaY in
-                            if enabled { crownScroll?(deltaY) }
-                        }
-                } else {
-                    Image(decorative: chrome.frameImage, scale: 2)
-                        .resizable()
-                        .allowsHitTesting(false)
-                    ForEach(chrome.controls, id: \.button.id) { control in
-                        HardwareButton(art: control, onButton: onButton)
-                            .zIndex(control.onTop ? 1 : -1)
-                    }
+                Image(decorative: chrome.frameImage, scale: 2)
+                    .resizable()
+                    .allowsHitTesting(false)
+                ForEach(chrome.controls, id: \.button.id) { control in
+                    HardwareButton(art: control, onButton: onButton, crownScroll: crownScroll)
+                        .zIndex(control.onTop ? 1 : -1)
                 }
 
                 screen
@@ -122,15 +116,6 @@ private struct ChromeSurface<Screen: View>: View {
             .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
         }
         .aspectRatio(chrome.size, contentMode: .fit)
-        // Defer the AppKit-backed view until after the first synchronous snapshot pass.
-        .task {
-            await Task.yield()
-            guard !Task.isCancelled else { return }
-            if session == nil {
-                session = ChromeSession(chrome: chrome)
-            }
-            status?.wrappedValue = session?.status
-        }
     }
 }
 
@@ -154,6 +139,10 @@ struct ButtonPress {
 private struct HardwareButton: View {
     let art: ControlArtwork
     let onButton: (DeviceButton, DeviceButtonPhase) -> Void
+    let crownScroll: ((CGFloat) -> Void)?
+    @State private var crownMounted = false
+    @State private var toothOffset: CGFloat = 0
+    @State private var switched = false
     @State private var hovering = false
     @State private var press = ButtonPress()
     @GestureState private var tracking = false
@@ -162,47 +151,123 @@ private struct HardwareButton: View {
     var body: some View {
         let button = art.button
         let hit = button.hitFrame
-        let rect = hovering && !press.isDown ? button.rolloverFrame : button.frame
-        Image(decorative: press.isDown ? art.down : art.normal, scale: 2)
+        let isSwitch = button.type == "switch"
+        let down = isSwitch ? switched : press.isDown
+        let rect = enabled && hovering && !press.isDown ? button.rolloverFrame : button.frame
+        Image(decorative: down ? art.down : art.normal, scale: 2)
             .resizable()
             .overlay {
-                if press.isDown && art.compositeUnder {
-                    Image(decorative: art.normal, scale: 2).resizable()
+                if button.type == "crown" {
+                    CrownRidges(offset: toothOffset)
+                        .mask(Image(decorative: down ? art.down : art.normal, scale: 2).resizable())
+                        .allowsHitTesting(false)
                 }
             }
             .frame(width: rect.width, height: rect.height)
             .offset(x: rect.midX - hit.midX, y: rect.midY - hit.midY)
-        .frame(width: hit.width, height: hit.height)
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .gesture(DragGesture(minimumDistance: 0)
-            .updating($tracking) { _, state, _ in state = true }
-            .onChanged { _ in
-                if enabled { emit(press.begin()) }
+            .animation(.easeOut(duration: 0.10), value: rect)
+            .frame(width: hit.width, height: hit.height)
+            .contentShape(Rectangle())
+            .overlay {
+                if crownMounted {
+                    CrownWheel { delta in
+                        // Only the visual phase wraps. Clients receive the original signed delta.
+                        toothOffset = (toothOffset + delta * 0.25).truncatingRemainder(dividingBy: CrownRidges.pitch)
+                        crownScroll?(delta)
+                    }
+                }
             }
-            .onEnded { value in
-                let inside = CGRect(origin: .zero, size: hit.size).contains(value.location)
-                emit(press.end(inside: enabled && inside))
-            })
-        .onChange(of: tracking) { _, active in
-            if !active { emit(press.end(inside: false)) }
-        }
-        .onChange(of: enabled) { _, active in
-            if !active { emit(press.end(inside: false)) }
-        }
-        .onDisappear { emit(press.end(inside: false)) }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: button.title))
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction {
-            guard enabled, !press.isDown else { return }
-            emit(press.begin())
-            emit(press.end(inside: true))
-        }
-        .position(x: hit.midX, y: hit.midY)
+            // ImageRenderer substitutes a warning badge for NSViewRepresentable.
+            // A snapshot needs only the artwork, never the live wheel receiver.
+            .task {
+                guard button.type == "crown" else { return }
+                await Task.yield()
+                if !Task.isCancelled { crownMounted = true }
+            }
+            .onHover { hovering = $0 }
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($tracking) { _, state, _ in state = true }
+                .onChanged { _ in
+                    if enabled { emit(press.begin()) }
+                }
+                .onEnded { value in
+                    let inside = CGRect(origin: .zero, size: hit.size).contains(value.location)
+                    emit(press.end(inside: enabled && inside))
+                })
+            .onChange(of: tracking) { _, active in
+                if !active { emit(press.end(inside: false)) }
+            }
+            .onChange(of: enabled) { _, active in
+                if !active { emit(press.end(inside: false)) }
+            }
+            .onDisappear { emit(press.end(inside: false)) }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: button.title))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAddTraits(switched ? .isSelected : [])
+            .accessibilityAction {
+                guard enabled, !press.isDown else { return }
+                emit(press.begin())
+                emit(press.end(inside: true))
+            }
+            .position(x: hit.midX, y: hit.midY)
     }
 
     private func emit(_ phases: [DeviceButtonPhase]) {
-        for phase in phases { onButton(art.button, phase) }
+        for phase in phases {
+            if phase == .click && art.button.type == "switch" { switched.toggle() }
+            onButton(art.button, phase)
+        }
+    }
+}
+
+/// The crown PDF has a smooth face. Approximate its curved edges by
+/// compressing the ridge spacing and fading the highlights near each end.
+private struct CrownRidges: View {
+    static let pitch: CGFloat = 3
+    let offset: CGFloat
+
+    var body: some View {
+        Canvas { context, size in
+            let radius = size.height / 2
+            let width = size.width / 4
+            guard radius > 0 else { return }
+            let count = Int(ceil(radius * 1.35 / Self.pitch))
+            for index in -count...count {
+                let distance = CGFloat(index) * Self.pitch + offset
+                let t = abs(distance) / radius
+                let edge = max(0, t - 1 / 3)
+                let y = t - 0.2 * edge * edge * (1 + 0.75 * edge)
+                guard y < 0.95 else { continue }
+                let length = width * sqrt(1 - y * y)
+                let center = radius * (distance < 0 ? 1 - y : 1 + y)
+                let rect = CGRect(x: size.width - (width + length) / 2,
+                                  y: center - 0.5, width: length, height: 1)
+                context.fill(Path(roundedRect: rect, cornerRadius: 0.3),
+                             with: .color(.white.opacity(0.4 - 0.33 * y)))
+            }
+        }
+    }
+}
+
+/// Only the crown receives AppKit wheel events. Leave the rest of the window,
+/// including scroll views inside the device, on the normal responder chain.
+private struct CrownWheel: NSViewRepresentable {
+    let onScroll: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> Receiver { Receiver(frame: .zero) }
+
+    func updateNSView(_ view: Receiver, context: Context) {
+        view.onScroll = context.environment.isEnabled ? onScroll : nil
+    }
+
+    final class Receiver: NSView {
+        var onScroll: ((CGFloat) -> Void)?
+
+        override func scrollWheel(with event: NSEvent) {
+            guard let onScroll else { return super.scrollWheel(with: event) }
+            let delta = -event.scrollingDeltaY
+            if delta.isFinite { onScroll(delta) }
+        }
     }
 }

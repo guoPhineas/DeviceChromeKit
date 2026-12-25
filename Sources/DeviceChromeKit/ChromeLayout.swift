@@ -45,7 +45,6 @@ struct Manifest: Decodable {
     struct Input: Decodable {
         let name, accessibilityTitle, type, image, imageDown: String
         let usagePage, usage: Int
-        let imageDownDrawMode: String?
         let onTop: Bool
         let anchor: Anchor
         let align: Align
@@ -58,6 +57,16 @@ struct Manifest: Decodable {
         }
         struct Offset: Decodable {
             let x, y: CGFloat
+        }
+
+        // The PDF includes the full travel of the key. Its normal and rollover
+        // frames have the same extent and differ only in their offset.
+        func visibleSize(_ page: CGSize) throws -> CGSize {
+            let normal = offsets.normal, hover = offsets.rollover
+            let size = CGSize(width: page.width - abs(normal.x - hover.x),
+                              height: page.height - abs(normal.y - hover.y))
+            guard size.width > 0, size.height > 0 else { throw ChromeError.invalidLayout(name) }
+            return size
         }
 
         func button(size: CGSize, in body: CGRect) -> DeviceButton {

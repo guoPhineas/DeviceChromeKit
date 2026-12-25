@@ -33,14 +33,18 @@ public struct DeviceModel: Identifiable, Sendable {
     let mask: URL?
     let sensor: URL?
 
-    /// Scans local developer profiles without loading their executables or starting a simulator.
-    ///
-    /// Requires readable DeviceKit and CoreSimulator resources. Their on-disk formats are
-    /// not public contracts. Skips profiles without compatible display and case metadata.
-    /// The default root is the shared developer directory, not the Xcode application bundle.
-    public static func installed(
-        developerRoot: URL = URL(fileURLWithPath: "/Library/Developer")
-    ) throws -> [DeviceModel] {
+    /// Prefer the snapshot from the build machine. Keep profile and artwork versions together.
+    public static func installed() throws -> [DeviceModel] {
+        try discover(bundle: DeviceAssets.bundledRoot, local: DeviceAssets.localRoot)
+    }
+
+    static func discover(bundle: URL?, local: URL) throws -> [DeviceModel] {
+        if let bundle, let models = try? installed(developerRoot: bundle) { return models }
+        return try installed(developerRoot: local)
+    }
+
+    /// Scans only the supplied root, without loading executables or starting a simulator.
+    public static func installed(developerRoot: URL) throws -> [DeviceModel] {
         let types = developerRoot.appending(path: "CoreSimulator/Profiles/DeviceTypes")
         let kit = developerRoot.appending(path: "DeviceKit")
         let fm = FileManager.default
